@@ -1,0 +1,373 @@
+name: Build APK v3
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v3
+        with: { gradle-version: 8.7 }
+      - name: Generate project
+        run: |
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "WanderPet"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF'
+          plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
+          android {
+              namespace = "com.example.pet"
+              compileSdk = 34
+              defaultConfig { applicationId = "com.example.pet"; minSdk = 26; targetSdk = 34; versionCode = 1; versionName = "1.0" }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <queries>
+                  <intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent>
+                  <intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.HOME"/></intent>
+              </queries>
+              <application android:label="WanderPet" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".PetService" android:exported="false" android:foregroundServiceType="specialUse">
+                      <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Floating pet overlay"/>
+                  </service>
+                  <service android:name=".PetAccess" android:exported="false"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+                      <meta-data android:name="android.accessibilityservice" android:resource="@xml/access_config"/>
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/access_config.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canRetrieveWindowContent="true"
+              android:description="@string/app_desc"
+              android:canPerformGestures="true"
+              android:accessibilityFlags="flagReportViewIds"
+              android:accessibilityEventTypes="typeWindowStateChanged"/>
+          EOF
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <resources><string name="app_desc">تسمح للشخصية بفتح التطبيقات واللعب بالأيقونات على الشاشة الرئيسية</string></resources>
+          EOF
+          mkdir -p app/src/main/java/com/example/pet
+          cat > app/src/main/java/com/example/pet/MainActivity.kt <<'EOF'
+          package com.example.pet
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1)
+                  val l = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 120, 48, 48) }
+                  fun btn(t: String, f: () -> Unit) = l.addView(Button(this).apply { text = t; setOnClickListener { f() } })
+                  btn("1) السماح بالعرض فوق التطبيقات") {
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                  }
+                  btn("2) تفعيل خدمة الإمكانية (WanderPet)") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                  btn("3) شغّل الشخصية 🐱 (وبعدها ارجع للرئيسية)") {
+                      if (Settings.canDrawOverlays(this)) startForegroundService(Intent(this, PetService::class.java))
+                      else Toast.makeText(this, "فعّل الخطوة 1 أول", Toast.LENGTH_SHORT).show()
+                  }
+                  btn("إيقاف") { stopService(Intent(this, PetService::class.java)) }
+                  setContentView(l)
+              }
+          }
+          EOF
+          mkdir -p app/src/main/java/com/example/pet
+          cat > app/src/main/java/com/example/pet/PetService.kt <<'EOF'
+          package com.example.pet
+
+          import android.app.*
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.PixelFormat
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.view.Gravity
+          import android.view.WindowManager
+          import android.view.WindowManager.LayoutParams as LP
+          import android.widget.TextView
+          import kotlin.math.min
+          import kotlin.random.Random
+
+          class PetService : Service() {
+              private lateinit var wm: WindowManager
+              private lateinit var pet: TextView
+              private lateinit var lp: LP
+              private val h = Handler(Looper.getMainLooper())
+              private var tx = 300
+              private var ty = 800
+              var speed = 20
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  instance = this
+                  getSystemService(NotificationManager::class.java)
+                      .createNotificationChannel(NotificationChannel("pet", "Pet", NotificationManager.IMPORTANCE_LOW))
+                  val n = Notification.Builder(this, "pet").setContentTitle("الشخصية تتجول 🐱")
+                      .setSmallIcon(android.R.drawable.star_on).build()
+                  startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  pet = TextView(this).apply { text = "🐱"; textSize = 40f }
+                  lp = LP(LP.WRAP_CONTENT, LP.WRAP_CONTENT, LP.TYPE_APPLICATION_OVERLAY,
+                      LP.FLAG_NOT_FOCUSABLE or LP.FLAG_NOT_TOUCHABLE or LP.FLAG_LAYOUT_IN_SCREEN, PixelFormat.TRANSLUCENT)
+                      .apply { gravity = Gravity.TOP or Gravity.START; x = 300; y = 800 }
+                  wm.addView(pet, lp)
+                  h.post(walk)
+                  h.post(check)
+              }
+
+              private val walk = object : Runnable {
+                  override fun run() {
+                      val dx = tx - lp.x
+                      val dy = ty - lp.y
+                      if (dx == 0 && dy == 0) {
+                          if (PetAccess.instance?.running != true && Random.nextInt(60) == 0) wander()
+                      } else {
+                          lp.x += if (dx > 0) min(speed, dx) else -min(speed, -dx)
+                          lp.y += if (dy > 0) min(speed, dy) else -min(speed, -dy)
+                          if (dx != 0) pet.scaleX = if (dx > 0) -1f else 1f
+                          wm.updateViewLayout(pet, lp)
+                      }
+                      h.postDelayed(this, 40)
+                  }
+              }
+
+              // كل 3 ثواني نشغّل حلقة اللعب إذا خدمة الإمكانية شغالة
+              private val check = object : Runnable {
+                  override fun run() {
+                      PetAccess.instance?.startLoop()
+                      h.postDelayed(this, 3000)
+                  }
+              }
+
+              private fun wander() {
+                  val d = resources.displayMetrics
+                  tx = Random.nextInt(0, d.widthPixels - 150)
+                  ty = Random.nextInt(150, d.heightPixels - 300)
+              }
+
+              fun goTo(x: Int, y: Int) { tx = x - pet.width / 2; ty = y - pet.height / 2 }
+              fun arrived() = tx == lp.x && ty == lp.y
+
+              override fun onDestroy() {
+                  h.removeCallbacksAndMessages(null)
+                  PetAccess.instance?.stopLoop()
+                  runCatching { wm.removeView(pet) }
+                  instance = null
+                  super.onDestroy()
+              }
+
+              companion object { var instance: PetService? = null }
+          }
+          EOF
+          mkdir -p app/src/main/java/com/example/pet
+          cat > app/src/main/java/com/example/pet/PetAccess.kt <<'EOF'
+          package com.example.pet
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.content.Intent
+          import android.graphics.Path
+          import android.graphics.Rect
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.accessibility.AccessibilityEvent
+          import android.view.accessibility.AccessibilityNodeInfo
+          import kotlin.random.Random
+
+          class PetAccess : AccessibilityService() {
+              private val h = Handler(Looper.getMainLooper())
+              var running = false
+                  private set
+
+              // تطبيقات ما تدخل عليها الشخصية أبداً (بنوك، رسائل، اتصال، إعدادات، متجر...)
+              private val blockedPkgs = listOf(
+                  "bank", "pay", "wallet", "finance", "dialer", "telecom", "incallui", "messag", "mms", "sms",
+                  "contacts", "settings", "vending", "packageinstaller", "permissioncontroller",
+                  "whatsapp", "telegram", "android.gm", "mail", "authenticator", "password"
+              )
+
+              // أزرار ما تكبس عليها (إرسال، حذف، شراء، دفع، اتصال...)
+              private val badWords = listOf(
+                  "send", "delete", "remove", "buy", "purchase", "pay", "confirm", "install", "uninstall",
+                  "call", "checkout", "transfer", "logout", "sign out", "submit", "share",
+                  "إرسال", "ارسال", "حذف", "شراء", "دفع", "تأكيد", "تثبيت", "اتصال", "اتصل",
+                  "تحويل", "خروج", "نشر", "مشاركة", "إزالة", "مسح"
+              )
+
+              override fun onServiceConnected() { instance = this }
+              override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
+              override fun onInterrupt() {}
+              override fun onDestroy() { stopLoop(); instance = null; super.onDestroy() }
+
+              fun startLoop() {
+                  if (running) return
+                  running = true
+                  h.postDelayed({ step() }, 1500)
+              }
+
+              fun stopLoop() {
+                  running = false
+                  h.removeCallbacksAndMessages(null)
+                  PetService.instance?.speed = 20
+              }
+
+              fun goHome() { performGlobalAction(GLOBAL_ACTION_HOME) }
+
+              private fun launcherPkg(): String? =
+                  packageManager.resolveActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0)
+                      ?.activityInfo?.packageName
+
+              private fun isBlocked(pkg: String?) = pkg == null || blockedPkgs.any { pkg.contains(it) }
+
+              // على الشاشة الرئيسية: تمشي لأيقونة، تكبس، تدخل التطبيق وتلعب فيه
+              private fun step() {
+                  if (!running) return
+                  val root = rootInActiveWindow
+                  if (root == null || root.packageName?.toString() != launcherPkg()) {
+                      h.postDelayed({ step() }, 3000) // مو على الشاشة الرئيسية، نستنى
+                      return
+                  }
+                  val d = resources.displayMetrics
+                  val icons = mutableListOf<AccessibilityNodeInfo>()
+                  collectIcons(root, icons, d.widthPixels)
+                  if (icons.isEmpty() || Random.nextInt(4) == 0) {
+                      val toLeft = Random.nextBoolean()
+                      val y = d.heightPixels * 0.5f
+                      swipe(d.widthPixels * (if (toLeft) 0.8f else 0.2f), y,
+                            d.widthPixels * (if (toLeft) 0.2f else 0.8f), y) { step() }
+                      return
+                  }
+                  val n = icons.random()
+                  val r = Rect().also { n.getBoundsInScreen(it) }
+                  PetService.instance?.goTo(r.centerX(), r.centerY())
+                  waitArrive {
+                      n.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                      h.postDelayed({ playInApp(System.currentTimeMillis() + Random.nextLong(10000, 25000)) }, 2500)
+                  }
+              }
+
+              // داخل التطبيق: تكبس وتسحب لين يتغير مزاجها وتطلع
+              private fun playInApp(endAt: Long) {
+                  if (!running) return
+                  val root = rootInActiveWindow
+                  if (root == null) { h.postDelayed({ playInApp(endAt) }, 1000); return }
+                  val pkg = root.packageName?.toString()
+                  if (pkg == launcherPkg() || pkg == packageName) { step(); return }
+                  if (isBlocked(pkg) || System.currentTimeMillis() > endAt) {
+                      goHome() // تغيّر مزاجها
+                      h.postDelayed({ step() }, 1500)
+                      return
+                  }
+                  val d = resources.displayMetrics
+                  if (Random.nextInt(4) == 0) {
+                      swipe(d.widthPixels * 0.5f, d.heightPixels * 0.7f,
+                            d.widthPixels * 0.5f, d.heightPixels * 0.3f) { playInApp(endAt) }
+                      return
+                  }
+                  val nodes = mutableListOf<AccessibilityNodeInfo>()
+                  collectInApp(root, nodes, d.heightPixels)
+                  val n = nodes.randomOrNull()
+                  if (n == null) { h.postDelayed({ playInApp(endAt) }, 1500); return }
+                  val r = Rect().also { n.getBoundsInScreen(it) }
+                  PetService.instance?.goTo(r.centerX(), r.centerY())
+                  waitArrive {
+                      n.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                      h.postDelayed({ playInApp(endAt) }, Random.nextLong(1500, 3500))
+                  }
+              }
+
+              private fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, next: () -> Unit) {
+                  PetService.instance?.goTo(x1.toInt(), y1.toInt())
+                  waitArrive {
+                      PetService.instance?.speed = 60
+                      PetService.instance?.goTo(x2.toInt(), y2.toInt())
+                      val p = Path().apply { moveTo(x1, y1); lineTo(x2, y2) }
+                      dispatchGesture(
+                          GestureDescription.Builder()
+                              .addStroke(GestureDescription.StrokeDescription(p, 0, 450)).build(), null, null)
+                      h.postDelayed({ PetService.instance?.speed = 20; next() }, 1800)
+                  }
+              }
+
+              private fun waitArrive(tries: Int = 0, done: () -> Unit) {
+                  if (!running) return
+                  if (PetService.instance?.arrived() != false || tries > 100) done()
+                  else h.postDelayed({ waitArrive(tries + 1, done) }, 100)
+              }
+
+              private fun collectIcons(n: AccessibilityNodeInfo, out: MutableList<AccessibilityNodeInfo>, w: Int) {
+                  if (n.isClickable && n.isVisibleToUser) {
+                      val r = Rect().also { n.getBoundsInScreen(it) }
+                      val max = w * 35 / 100
+                      if (r.width() in 1..max && r.height() in 1..max) out += n
+                  }
+                  for (i in 0 until n.childCount) n.getChild(i)?.let { collectIcons(it, out, w) }
+              }
+
+              private fun collectInApp(n: AccessibilityNodeInfo, out: MutableList<AccessibilityNodeInfo>, screenH: Int) {
+                  if (n.isClickable && n.isVisibleToUser) {
+                      val r = Rect().also { n.getBoundsInScreen(it) }
+                      if (r.width() > 0 && r.height() in 1..(screenH * 40 / 100) && !isDangerous(n)) out += n
+                  }
+                  for (i in 0 until n.childCount) n.getChild(i)?.let { collectInApp(it, out, screenH) }
+              }
+
+              private fun allText(n: AccessibilityNodeInfo, depth: Int = 0): String {
+                  var s = (n.text?.toString() ?: "") + " " + (n.contentDescription?.toString() ?: "") +
+                      " " + (n.viewIdResourceName ?: "")
+                  if (depth < 3) for (i in 0 until n.childCount) n.getChild(i)?.let { s += " " + allText(it, depth + 1) }
+                  return s.lowercase()
+              }
+
+              private fun isDangerous(n: AccessibilityNodeInfo): Boolean {
+                  val t = allText(n)
+                  return badWords.any { t.contains(it) }
+              }
+
+              companion object { var instance: PetAccess? = null }
+          }
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with: { name: WanderPet-apk-v3, path: app/build/outputs/apk/debug/app-debug.apk }
